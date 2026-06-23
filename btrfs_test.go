@@ -72,23 +72,23 @@ func TestSearchFileSingleExtent(t *testing.T) {
 		},
 	}
 
-	seen := make(map[uint64]struct{})
-	stats, err := searchFile(mock, 256, seen)
-	if err != nil {
-		t.Fatalf("searchFile: %v", err)
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err != nil {
+		t.Fatalf("searchFileInto: %v", err)
 	}
 
-	if stats.nExts != 1 {
-		t.Errorf("nExts = %d, want 1", stats.nExts)
+	if acc.NExtents != 1 {
+		t.Errorf("NExtents = %d, want 1", acc.NExtents)
 	}
-	if stats.disk[CompNone] != 4096 {
-		t.Errorf("disk[none] = %d, want 4096", stats.disk[CompNone])
+	cs := acc.ByType[int(CompNone)]
+	if cs.Disk != 4096 {
+		t.Errorf("Disk[none] = %d, want 4096", cs.Disk)
 	}
-	if stats.uncomp[CompNone] != 4096 {
-		t.Errorf("uncomp[none] = %d, want 4096", stats.uncomp[CompNone])
+	if cs.Uncomp != 4096 {
+		t.Errorf("Uncomp[none] = %d, want 4096", cs.Uncomp)
 	}
-	if stats.refd[CompNone] != 4096 {
-		t.Errorf("refd[none] = %d, want 4096", stats.refd[CompNone])
+	if cs.Refd != 4096 {
+		t.Errorf("Refd[none] = %d, want 4096", cs.Refd)
 	}
 }
 
@@ -106,23 +106,22 @@ func TestSearchFileMultipleExtents(t *testing.T) {
 		},
 	}
 
-	seen := make(map[uint64]struct{})
-	stats, err := searchFile(mock, 256, seen)
-	if err != nil {
-		t.Fatalf("searchFile: %v", err)
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err != nil {
+		t.Fatalf("searchFileInto: %v", err)
 	}
 
-	if stats.nExts != 3 {
-		t.Errorf("nExts = %d, want 3", stats.nExts)
+	if acc.NExtents != 3 {
+		t.Errorf("NExtents = %d, want 3", acc.NExtents)
 	}
-	if stats.disk[CompNone] != 4096 {
-		t.Errorf("disk[none] = %d, want 4096", stats.disk[CompNone])
+	if acc.ByType[int(CompNone)].Disk != 4096 {
+		t.Errorf("Disk[none] = %d, want 4096", acc.ByType[int(CompNone)].Disk)
 	}
-	if stats.disk[CompLzo] != 4096 {
-		t.Errorf("disk[lzo] = %d, want 4096", stats.disk[CompLzo])
+	if acc.ByType[int(CompLzo)].Disk != 4096 {
+		t.Errorf("Disk[lzo] = %d, want 4096", acc.ByType[int(CompLzo)].Disk)
 	}
-	if stats.uncomp[CompLzo] != 8192 {
-		t.Errorf("uncomp[lzo] = %d, want 8192", stats.uncomp[CompLzo])
+	if acc.ByType[int(CompLzo)].Uncomp != 8192 {
+		t.Errorf("Uncomp[lzo] = %d, want 8192", acc.ByType[int(CompLzo)].Uncomp)
 	}
 }
 
@@ -141,21 +140,20 @@ func TestSearchFileInlineExtent(t *testing.T) {
 		},
 	}
 
-	seen := make(map[uint64]struct{})
-	stats, err := searchFile(mock, 256, seen)
-	if err != nil {
-		t.Fatalf("searchFile: %v", err)
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err != nil {
+		t.Fatalf("searchFileInto: %v", err)
 	}
 
-	if stats.nInln != 1 {
-		t.Errorf("nInln = %d, want 1", stats.nInln)
+	if acc.NInline != 1 {
+		t.Errorf("NInline = %d, want 1", acc.NInline)
 	}
 	expectedDisk := uint64(fileExtentItemSize+512) - uint64(inlineHeaderSize)
-	if stats.disk[CompNone] != expectedDisk {
-		t.Errorf("disk[none] = %d, want %d", stats.disk[CompNone], expectedDisk)
+	if acc.ByType[int(CompNone)].Disk != expectedDisk {
+		t.Errorf("Disk[none] = %d, want %d", acc.ByType[int(CompNone)].Disk, expectedDisk)
 	}
-	if stats.uncomp[CompNone] != 1024 {
-		t.Errorf("uncomp[none] = %d, want 1024", stats.uncomp[CompNone])
+	if acc.ByType[int(CompNone)].Uncomp != 1024 {
+		t.Errorf("Uncomp[none] = %d, want 1024", acc.ByType[int(CompNone)].Uncomp)
 	}
 }
 
@@ -171,20 +169,19 @@ func TestSearchFileReflinkDedup(t *testing.T) {
 		},
 	}
 
-	seen := make(map[uint64]struct{})
-	stats, err := searchFile(mock, 256, seen)
-	if err != nil {
-		t.Fatalf("searchFile: %v", err)
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err != nil {
+		t.Fatalf("searchFileInto: %v", err)
 	}
 
-	if stats.disk[CompNone] != 4096 {
-		t.Errorf("disk[none] = %d, want 4096 (deduped)", stats.disk[CompNone])
+	if acc.ByType[int(CompNone)].Disk != 4096 {
+		t.Errorf("Disk[none] = %d, want 4096 (deduped)", acc.ByType[int(CompNone)].Disk)
 	}
-	if stats.refd[CompNone] != 8192 {
-		t.Errorf("refd[none] = %d, want 8192", stats.refd[CompNone])
+	if acc.ByType[int(CompNone)].Refd != 8192 {
+		t.Errorf("Refd[none] = %d, want 8192", acc.ByType[int(CompNone)].Refd)
 	}
-	if stats.nRefs != 2 {
-		t.Errorf("nRefs = %d, want 2", stats.nRefs)
+	if acc.NRefs != 2 {
+		t.Errorf("NRefs = %d, want 2", acc.NRefs)
 	}
 }
 
@@ -198,17 +195,16 @@ func TestSearchFileHole(t *testing.T) {
 		},
 	}
 
-	seen := make(map[uint64]struct{})
-	stats, err := searchFile(mock, 256, seen)
-	if err != nil {
-		t.Fatalf("searchFile: %v", err)
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err != nil {
+		t.Fatalf("searchFileInto: %v", err)
 	}
 
-	if stats.nExts != 0 {
-		t.Errorf("nExts = %d, want 0 (hole)", stats.nExts)
+	if acc.NExtents != 0 {
+		t.Errorf("NExtents = %d, want 0 (hole)", acc.NExtents)
 	}
-	if stats.disk[CompNone] != 0 {
-		t.Errorf("disk[none] = %d, want 0 (hole)", stats.disk[CompNone])
+	if acc.Total.Disk != 0 {
+		t.Errorf("Total.Disk = %d, want 0 (hole)", acc.Total.Disk)
 	}
 }
 
@@ -222,17 +218,16 @@ func TestSearchFilePrealloc(t *testing.T) {
 		},
 	}
 
-	seen := make(map[uint64]struct{})
-	stats, err := searchFile(mock, 256, seen)
-	if err != nil {
-		t.Fatalf("searchFile: %v", err)
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err != nil {
+		t.Fatalf("searchFileInto: %v", err)
 	}
 
-	if stats.nExts != 1 {
-		t.Errorf("nExts = %d, want 1", stats.nExts)
+	if acc.NExtents != 1 {
+		t.Errorf("NExtents = %d, want 1", acc.NExtents)
 	}
-	if stats.disk[compPreallocIdx] != 8192 {
-		t.Errorf("disk[prealloc] = %d, want 8192", stats.disk[compPreallocIdx])
+	if acc.ByType[compPreallocIdx].Disk != 8192 {
+		t.Errorf("Disk[prealloc] = %d, want 8192", acc.ByType[compPreallocIdx].Disk)
 	}
 }
 
@@ -257,14 +252,13 @@ func TestSearchFileBufferRetry(t *testing.T) {
 		},
 	}
 
-	seen := make(map[uint64]struct{})
-	stats, err := searchFile(mock, 256, seen)
-	if err != nil {
-		t.Fatalf("searchFile: %v", err)
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err != nil {
+		t.Fatalf("searchFileInto: %v", err)
 	}
 
-	if stats.nExts != 514 {
-		t.Errorf("nExts = %d, want 514", stats.nExts)
+	if acc.NExtents != 514 {
+		t.Errorf("NExtents = %d, want 514", acc.NExtents)
 	}
 	if mock.callCount != 2 {
 		t.Errorf("callCount = %d, want 2 (retried)", mock.callCount)
@@ -273,8 +267,8 @@ func TestSearchFileBufferRetry(t *testing.T) {
 
 func TestSearchFileIOCTLError(t *testing.T) {
 	mock := &mockIOCTLErr{err: errors.New("ENOTTY")}
-	_, err := searchFile(mock, 256, make(map[uint64]struct{}))
-	if err == nil {
+	acc := NewSummary()
+	if err := searchFileInto(mock, 256, acc); err == nil {
 		t.Error("expected error, got nil")
 	}
 }
@@ -288,8 +282,8 @@ func (m *mockIOCTLErr) treeSearchV2(args *SearchArgsV2) error {
 }
 
 func TestSearchFileGlobalDedup(t *testing.T) {
-	// Two files sharing the same seen map, with the same disk_bytenr (reflink)
-	sharedSeen := make(map[uint64]struct{})
+	// Two files sharing the same Summary, with the same disk_bytenr (reflink)
+	acc := NewSummary()
 
 	mock1 := &mockIOCTL{
 		responses: []mockResponse{
@@ -299,9 +293,13 @@ func TestSearchFileGlobalDedup(t *testing.T) {
 			}},
 		},
 	}
-	s1, err := searchFile(mock1, 256, sharedSeen)
-	if err != nil {
-		t.Fatalf("searchFile 1: %v", err)
+	if err := searchFileInto(mock1, 256, acc); err != nil {
+		t.Fatalf("searchFileInto 1: %v", err)
+	}
+
+	// First file counts the extent
+	if acc.NExtents != 1 {
+		t.Errorf("after file1: NExtents = %d, want 1", acc.NExtents)
 	}
 
 	mock2 := &mockIOCTL{
@@ -312,24 +310,47 @@ func TestSearchFileGlobalDedup(t *testing.T) {
 			}},
 		},
 	}
-	s2, err := searchFile(mock2, 257, sharedSeen)
-	if err != nil {
-		t.Fatalf("searchFile 2: %v", err)
+	if err := searchFileInto(mock2, 257, acc); err != nil {
+		t.Fatalf("searchFileInto 2: %v", err)
 	}
 
-	// First file counts the extent
-	if s1.nExts != 1 {
-		t.Errorf("file1 nExts = %d, want 1", s1.nExts)
-	}
-	// Second file should NOT count it again (global dedup)
-	if s2.nExts != 0 {
-		t.Errorf("file2 nExts = %d, want 0 (global dedup)", s2.nExts)
+	// Second file should NOT count extent again (global dedup)
+	if acc.NExtents != 1 {
+		t.Errorf("after file2: NExtents = %d, want 1 (global dedup)", acc.NExtents)
 	}
 	// But refd should count for both
-	if s1.refd[CompNone] != 4096 {
-		t.Errorf("file1 refd = %d, want 4096", s1.refd[CompNone])
+	if acc.ByType[int(CompNone)].Refd != 8192 {
+		t.Errorf("Refd[none] = %d, want 8192", acc.ByType[int(CompNone)].Refd)
 	}
-	if s2.refd[CompNone] != 4096 {
-		t.Errorf("file2 refd = %d, want 4096", s2.refd[CompNone])
+	if acc.NRefs != 2 {
+		t.Errorf("NRefs = %d, want 2", acc.NRefs)
+	}
+}
+
+func BenchmarkSearchFile(b *testing.B) {
+	mock := &mockIOCTL{
+		responses: []mockResponse{
+			{nrItems: 10, items: func() []mockItem {
+				items := make([]mockItem, 10)
+				for i := range items {
+					items[i] = mockItem{
+						transID: 100, objectID: 256, offset: uint64(i * 4096),
+						itemType: BTRFS_EXTENT_DATA_KEY,
+						data:     makeExtentData(0, BTRFS_FILE_EXTENT_REG, uint64(0x100000+i*0x1000), 4096, 4096, 4096),
+					}
+				}
+				return items
+			}()},
+		},
+	}
+
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		mock.callCount = 0
+		acc := NewSummary()
+		if err := searchFileInto(mock, 256, acc); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

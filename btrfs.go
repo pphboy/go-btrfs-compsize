@@ -4,8 +4,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -28,6 +30,7 @@ type Summary struct {
 	ByType   map[int]CompStats // key is CompType or compPreallocIdx
 	Total    CompStats
 	seen     map[uint64]struct{} // global extent dedup
+	fragEnd  uint64              // per-file fragmentation tracking (reset per file)
 }
 
 // NewSummary creates an initialized Summary.
@@ -38,49 +41,41 @@ func NewSummary() *Summary {
 	}
 }
 
-// fileStats holds per-file statistics during processing.
-type fileStats struct {
-	disk    [maxEntries]uint64
-	uncomp  [maxEntries]uint64
-	refd    [maxEntries]uint64
-	nFiles  uint64
-	nExts   uint64
-	nRefs   uint64
-	nInln   uint64
-	nFrag   uint64
-	fragEnd uint64
-}
-
 // ioctler abstracts the btrfs IOCTL call for testability.
 type ioctler interface {
 	treeSearchV2(args *SearchArgsV2) error
 }
 
-// searchFile queries extent information for a single inode via TREE_SEARCH_V2.
-// seen is a shared map for global extent deduplication across files.
-func searchFile(ictl ioctler, ino uint64, seen map[uint64]struct{}) (*fileStats, error) {
-	ws := &fileStats{
-		fragEnd: ^uint64(0), // max uint64
+// Pool for SearchArgsV2 to avoid 65KB per-file heap allocations.
+var searchArgsPool = sync.Pool{
+	New: func() any {
+		return &SearchArgsV2{BufSize: 65536}
+	},
+}
+
+// searchFileInto queries extent information for a single inode and accumulates
+// results directly into acc. This avoids per-file fileStats allocations.
+func searchFileInto(ictl ioctler, ino uint64, acc *Summary) error {
+	args := searchArgsPool.Get().(*SearchArgsV2)
+	defer searchArgsPool.Put(args)
+
+	args.Key = SearchKey{
+		MinObjectID: ino,
+		MaxObjectID: ino,
+		MinOffset:   0,
+		MaxOffset:   ^uint64(0),
+		MinTransID:  0,
+		MaxTransID:  ^uint64(0),
+		MinType:     BTRFS_EXTENT_DATA_KEY,
+		MaxType:     BTRFS_EXTENT_DATA_KEY,
+		NrItems:     ^uint32(0),
 	}
 
-	args := &SearchArgsV2{
-		Key: SearchKey{
-			MinObjectID: ino,
-			MaxObjectID: ino,
-			MinOffset:   0,
-			MaxOffset:   ^uint64(0),
-			MinTransID:  0,
-			MaxTransID:  ^uint64(0),
-			MinType:     BTRFS_EXTENT_DATA_KEY,
-			MaxType:     BTRFS_EXTENT_DATA_KEY,
-			NrItems:     ^uint32(0),
-		},
-		BufSize: 65536,
-	}
+	acc.fragEnd = ^uint64(0)
 
 	for {
 		if err := ictl.treeSearchV2(args); err != nil {
-			return nil, fmt.Errorf("TREE_SEARCH_V2: %w", err)
+			return fmt.Errorf("TREE_SEARCH_V2: %w", err)
 		}
 
 		nrItems := args.Key.NrItems
@@ -91,7 +86,7 @@ func searchFile(ictl ioctler, ino uint64, seen map[uint64]struct{}) (*fileStats,
 		bp := args.Buf[:]
 		var lastOffset uint64
 		for i := uint32(0); i < nrItems; i++ {
-			if len(bp) < 32 { // SearchHeader size
+			if len(bp) < 32 {
 				break
 			}
 			head := SearchHeader{
@@ -110,12 +105,11 @@ func searchFile(ictl ioctler, ino uint64, seen map[uint64]struct{}) (*fileStats,
 			itemData := bp[:head.Len]
 			bp = bp[head.Len:]
 
-			if err := processExtent(itemData, ws, seen); err != nil {
-				return nil, fmt.Errorf("process extent: %w", err)
+			if err := processExtent(itemData, acc); err != nil {
+				return fmt.Errorf("process extent: %w", err)
 			}
 		}
 
-		// Retry if buffer was full (>512 items suggests potential overflow)
 		if args.Key.NrItems > 512 {
 			args.Key.NrItems = ^uint32(0)
 			args.Key.MinOffset = lastOffset + 1
@@ -124,10 +118,10 @@ func searchFile(ictl ioctler, ino uint64, seen map[uint64]struct{}) (*fileStats,
 		break
 	}
 
-	return ws, nil
+	return nil
 }
 
-func processExtent(data []byte, ws *fileStats, seen map[uint64]struct{}) error {
+func processExtent(data []byte, acc *Summary) error {
 	info, err := parseExtentItem(data)
 	if err != nil {
 		return err
@@ -139,12 +133,19 @@ func processExtent(data []byte, ws *fileStats, seen map[uint64]struct{}) error {
 
 	if info.IsInline {
 		idx := int(info.CompType)
-		ws.disk[idx] += info.DiskBytes
-		ws.uncomp[idx] += info.RamBytes
-		ws.refd[idx] += info.RamBytes
-		ws.nInln++
-		ws.nFrag++
-		ws.fragEnd = ^uint64(0)
+		cs := acc.ByType[idx]
+		cs.Disk += info.DiskBytes
+		cs.Uncomp += info.RamBytes
+		cs.Refd += info.RamBytes
+		acc.ByType[idx] = cs
+
+		acc.Total.Disk += info.DiskBytes
+		acc.Total.Uncomp += info.RamBytes
+		acc.Total.Refd += info.RamBytes
+
+		acc.NInline++
+		acc.NFrag++
+		acc.fragEnd = ^uint64(0)
 		return nil
 	}
 
@@ -155,121 +156,104 @@ func processExtent(data []byte, ws *fileStats, seen map[uint64]struct{}) error {
 		idx = int(info.CompType)
 	}
 
-	// Dedup: count disk bytes only once per unique extent
 	pageno := info.DiskBytenr >> 12
-	if _, exists := seen[pageno]; !exists {
-		seen[pageno] = struct{}{}
-		ws.disk[idx] += info.DiskBytes
-		ws.uncomp[idx] += info.RamBytes
-		ws.nExts++
-	}
-	ws.refd[idx] += info.RefBytes
-	ws.nRefs++
+	if _, exists := acc.seen[pageno]; !exists {
+		acc.seen[pageno] = struct{}{}
 
-	// Fragmentation: count contiguous extent runs
-	if info.DiskBytenr != ws.fragEnd {
-		ws.nFrag++
+		cs := acc.ByType[idx]
+		cs.Disk += info.DiskBytes
+		cs.Uncomp += info.RamBytes
+		acc.ByType[idx] = cs
+
+		acc.Total.Disk += info.DiskBytes
+		acc.Total.Uncomp += info.RamBytes
+
+		acc.NExtents++
 	}
-	ws.fragEnd = info.DiskBytenr + info.DiskBytes
+
+	cs := acc.ByType[idx]
+	cs.Refd += info.RefBytes
+	acc.ByType[idx] = cs
+	acc.Total.Refd += info.RefBytes
+	acc.NRefs++
+
+	if info.DiskBytenr != acc.fragEnd {
+		acc.NFrag++
+	}
+	acc.fragEnd = info.DiskBytenr + info.DiskBytes
 
 	return nil
 }
 
 // Query queries compression statistics for a file or directory (recursive).
-// Equivalent to compsize <path>.
 func Query(path string) (*Summary, error) {
 	acc := NewSummary()
-	if err := walkPath(path, acc, false, nil); err != nil {
+	if err := walkPath(path, acc, false); err != nil {
 		return nil, err
 	}
 	return acc, nil
 }
 
 // Walk walks the directory tree rooted at path, accumulating stats into acc.
-// If oneFS is true, it does not cross filesystem boundaries.
 func Walk(path string, acc *Summary, oneFS bool) error {
-	return walkPath(path, acc, oneFS, nil)
+	return walkPath(path, acc, oneFS)
 }
 
-func walkPath(path string, acc *Summary, oneFS bool, rootDev *uint64) error {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", path, err)
-	}
+func walkPath(root string, acc *Summary, oneFS bool) error {
+	var rootDev uint64
+	first := true
 
-	// Skip special files
-	mode := fi.Mode()
-	if mode&os.ModeSymlink != 0 || mode&os.ModeDevice != 0 || mode&os.ModeNamedPipe != 0 || mode&os.ModeSocket != 0 {
-		return nil
-	}
-
-	sys := fi.Sys().(*syscall.Stat_t)
-
-	if oneFS && rootDev != nil && sys.Dev != *rootDev {
-		return nil
-	}
-
-	if fi.IsDir() {
-		dev := sys.Dev
-		entries, err := os.ReadDir(path)
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return fmt.Errorf("readdir %s: %w", path, err)
-		}
-		for _, entry := range entries {
-			if entry.Name() == "." || entry.Name() == ".." {
-				continue
+			if os.IsPermission(err) {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
+				return nil
 			}
-			childPath := filepath.Join(path, entry.Name())
-			if err := walkPath(childPath, acc, oneFS, &dev); err != nil {
-				if os.IsPermission(err) {
-					fmt.Fprintf(os.Stderr, "%s: %v\n", childPath, err)
-					continue
-				}
-				return err
-			}
+			return err
 		}
-		return nil
-	}
 
-	if !fi.Mode().IsRegular() {
-		return nil
-	}
-
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENOENT) {
+		// Skip non-regular, non-directory entries (symlinks, devices, etc.)
+		t := d.Type()
+		if t&os.ModeSymlink != 0 || t&os.ModeDevice != 0 || t&os.ModeNamedPipe != 0 || t&os.ModeSocket != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		return fmt.Errorf("open %s: %w", path, err)
-	}
-	defer unix.Close(fd)
 
-	ictl := &realIOCTL{fd: fd}
-	ws, err := searchFile(ictl, sys.Ino, acc.seen)
-	if err != nil {
-		return fmt.Errorf("search %s: %w", path, err)
-	}
+		if !d.IsDir() {
+			// Need Stat for inode and dev
+			fi, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			sys := fi.Sys().(*syscall.Stat_t)
 
-	acc.NFiles++
-	acc.NExtents += ws.nExts
-	acc.NRefs += ws.nRefs
-	acc.NInline += ws.nInln
-	acc.NFrag += ws.nFrag
+			if first {
+				rootDev = sys.Dev
+				first = false
+			}
 
-	for i := 0; i < maxEntries; i++ {
-		if ws.uncomp[i] == 0 && ws.refd[i] == 0 {
-			continue
+			if oneFS && sys.Dev != rootDev {
+				return nil
+			}
+
+			fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
+			if err != nil {
+				if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENOENT) {
+					return nil
+				}
+				return fmt.Errorf("open %s: %w", path, err)
+			}
+			defer unix.Close(fd)
+
+			ictl := &realIOCTL{fd: fd}
+			if err := searchFileInto(ictl, sys.Ino, acc); err != nil {
+				return fmt.Errorf("search %s: %w", path, err)
+			}
+			acc.NFiles++
 		}
-		cs := acc.ByType[i]
-		cs.Disk += ws.disk[i]
-		cs.Uncomp += ws.uncomp[i]
-		cs.Refd += ws.refd[i]
-		acc.ByType[i] = cs
 
-		acc.Total.Disk += ws.disk[i]
-		acc.Total.Uncomp += ws.uncomp[i]
-		acc.Total.Refd += ws.refd[i]
-	}
-
-	return nil
+		return nil
+	})
 }
